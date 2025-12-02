@@ -1,0 +1,106 @@
+pipeline {
+    agent {
+        label 'my-server2' // Target Jenkins agent label
+    }
+
+    environment {
+
+        HOST_USER = 'dressy' 
+        HOST_IP = '172.187.203.10' 
+        APP_DIR = '/home/dressy/airbnb-frontend'
+        DOCKER_COMPOSE_FILE = 'docker-compose.prod.yml'
+        CANARY_HOST_IP = '51.143.216.188' 
+
+        SSH_CREDENTIAL_ID = 'pipeline'
+        GIT_CREDENTIAL_ID = 'pipeline'
+    }
+
+    stages {
+        stage('Checkout Code') {
+            steps {
+                echo 'Cloning source code explicitly...'
+                git branch: 'master', 
+                    credentialsId: env.GIT_CREDENTIAL_ID,
+                    url: 'https://github.com/Dressy10/airbnb.git'
+            }
+        }
+        
+        stage('Build Frontend (React)') {
+            steps {
+                echo 'Building React application from the root directory...'
+                sh 'npm install'
+                sh 'npm run build' 
+            }
+        }
+        
+        stage('Test') {
+            steps {
+                echo 'Running unit tests...'
+                sh 'npm test -- --watchAll=false'
+            }
+        }
+
+        
+        stage('1. Deploy to Canary (V2)') {
+            environment {
+                // Override IP and User for the Canary VM
+                HOST_IP = "${env.CANARY_HOST_IP}" 
+                HOST_USER = 'azureuser' // Correct Staging VM user
+                APP_DIR = '/home/azureuser/airbnb-frontend' // Correct directory for 'azureuser'
+            }
+            steps {
+                echo "Deploying NEW version (V2) to Canary VM: ${env.HOST_IP} as user ${env.HOST_USER}"
+                
+                sshagent(credentials: [env.SSH_CREDENTIAL_ID]) {
+                    sh """
+                    ssh -o StrictHostKeyChecking=no ${env.HOST_USER}@${env.HOST_IP} "mkdir -p ${env.APP_DIR}"
+                    """
+                    sh """
+                    scp -r ./build ./$DOCKER_COMPOSE_FILE ${env.HOST_USER}@${env.HOST_IP}:${env.APP_DIR}/
+                    """
+                    sh """
+                    ssh -o StrictHostKeyChecking=no ${env.HOST_USER}@${env.HOST_IP} "
+                        cd ${env.APP_DIR}
+                        # Using older 'docker-compose' V1 syntax (as previously corrected)
+                        docker-compose -f ${env.DOCKER_COMPOSE_FILE} down
+                        docker-compose -f ${env.DOCKER_COMPOSE_FILE} up -d 
+                    "
+                    """
+                }
+            }
+        }
+
+
+        stage('2. Canary Verification Gate') {
+            steps {
+                echo "Canary deployment complete. Traffic is split 50/50 between 172.187.203.10 (Prod) and ${env.CANARY_HOST_IP} (Canary)."
+                input message: "Canary version live on ${env.CANARY_HOST_IP}. Verify stability before proceeding to Production Rollout.", 
+                      ok: 'Proceed to Full Rollout'
+            }
+        }
+        
+
+        stage('3. Deploy to Production (V2)') {
+            steps {
+                echo "Deploying VERIFIED version (V2) to Production VM: ${env.HOST_IP} as user ${env.HOST_USER}"
+                
+                sshagent(credentials: [env.SSH_CREDENTIAL_ID]) {
+                    sh """
+                    ssh -o StrictHostKeyChecking=no ${env.HOST_USER}@${env.HOST_IP} "mkdir -p ${env.APP_DIR}"
+                    """
+                    sh """
+                    scp -r ./build ./$DOCKER_COMPOSE_FILE ${env.HOST_USER}@${env.HOST_IP}:${env.APP_DIR}/
+                    """
+                    sh """
+                    ssh -o StrictHostKeyChecking=no ${env.HOST_USER}@${env.HOST_IP} "
+                        cd ${env.APP_DIR}
+                        # CORRECTION: Revert to Docker Compose V2 (non-hyphenated)
+                        docker compose -f ${env.DOCKER_COMPOSE_FILE} down
+                        docker compose -f ${env.DOCKER_COMPOSE_FILE} up -d 
+                    "
+                    """
+                }
+            }
+        }
+    }
+}
